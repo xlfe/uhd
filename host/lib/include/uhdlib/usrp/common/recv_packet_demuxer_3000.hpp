@@ -55,10 +55,16 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
     }
 
     // Register before enabling the FPGA. Keep this route through transport teardown.
-    void register_copy_sid(uint32_t sid)
+    void register_copy_sid(uint32_t sid, size_t capacity = 8)
     {
         std::lock_guard<std::mutex> lock(mutex);
-        _copy_queues.try_emplace(sid);
+        _copy_queues.try_emplace(sid, copy_route_t{capacity, 0, {}});
+    }
+
+    uint64_t copy_sid_drops(uint32_t sid)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return _copy_queues.at(sid).drops;
     }
 
     std::vector<uint8_t> poll_copy_sid(uint32_t sid, bool pump)
@@ -68,7 +74,7 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
             _internal_get_recv_buff(sid, 0.0);
         }
         std::lock_guard<std::mutex> lock(mutex);
-        auto& queue = _copy_queues.at(sid);
+        auto& queue = _copy_queues.at(sid).packets;
         if (queue.empty()) {
             return {};
         }
@@ -102,10 +108,12 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
                 std::lock_guard<std::mutex> lock(mutex);
                 auto copy_route = _copy_queues.find(new_sid);
                 if (copy_route != _copy_queues.end()) {
-                    auto& queue = copy_route->second;
-                    if (queue.size() < 8) {
+                    auto& route = copy_route->second;
+                    if (route.packets.size() < route.capacity) {
                         const auto bytes = buff->cast<const uint8_t*>();
-                        queue.emplace(bytes, bytes + buff->size());
+                        route.packets.emplace(bytes, bytes + buff->size());
+                    } else {
+                        ++route.drops;
                     }
                     buff.reset();
                 } else if (new_sid != sid) {
@@ -137,7 +145,12 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
 
     typedef std::queue<transport::managed_recv_buffer::sptr> queue_type_t;
     std::map<uint32_t, queue_type_t> _queues;
-    std::map<uint32_t, std::queue<std::vector<uint8_t>>> _copy_queues;
+    struct copy_route_t {
+        size_t capacity;
+        uint64_t drops;
+        std::queue<std::vector<uint8_t>> packets;
+    };
+    std::map<uint32_t, copy_route_t> _copy_queues;
     transport::zero_copy_if::sptr _xport;
     std::mutex mutex;
 };

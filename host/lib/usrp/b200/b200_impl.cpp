@@ -622,7 +622,10 @@ b200_impl::b200_impl(
     constexpr uint32_t extension_status_reg = 32;
     const uint64_t extension_status = _local_ctrl->peek64(extension_status_reg);
     if ((uint32_t(extension_status >> 32) & 0xFFFFFFFC) == 0x43300000) {
-        _demux->register_copy_sid(extension_sid);
+        const auto copy_frames = device_addr.cast<size_t>("kintex_copy_frames", 8);
+        if (copy_frames < 8 || copy_frames > 4096)
+            throw uhd::value_error("kintex_copy_frames must be between 8 and 4096");
+        _demux->register_copy_sid(extension_sid, copy_frames);
         const auto extension = mb_path / "kintex_c0";
         _tree->create<uint64_t>(extension / "status").set_publisher(
             [ctrl = _local_ctrl]() { return ctrl->peek64(extension_status_reg); });
@@ -632,6 +635,8 @@ b200_impl::b200_impl(
             });
         _tree->create<uint32_t>(extension / "event").add_coerced_subscriber(
             [ctrl = _local_ctrl](uint32_t payload) { ctrl->poke32(57 * 4, payload); });
+        _tree->create<uint64_t>(extension / "host_copy_drops").set_publisher(
+            [demux = _demux]() { return demux->copy_sid_drops(extension_sid); });
         _tree->create<std::vector<uint8_t>>(extension / "packet").set_publisher(
             [demux = _demux]() { return demux->poll_copy_sid(extension_sid, false); });
         _tree->create<std::vector<uint8_t>>(extension / "packet_idle").set_publisher(
