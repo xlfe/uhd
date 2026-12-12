@@ -11,7 +11,9 @@
 #include <uhd/usrp/dboard_iface.hpp>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace py = pybind11;
 
@@ -42,6 +44,9 @@ void export_property_tree(py::module& m)
     export_property<double>(m, "double");
     export_property<std::string>(m, "str");
     export_property<bool>(m, "bool");
+    export_property<uint32_t>(m, "uint32");
+    export_property<uint64_t>(m, "uint64");
+    export_property<std::vector<uint8_t>>(m, "byte_vector");
     export_property<uhd::meta_range_t>(m, "range");
     export_property<uhd::device_addr_t>(m, "device_addr");
     export_property<uhd::usrp::dboard_iface::sptr>(m, "dboard_iface");
@@ -61,6 +66,15 @@ void export_property_tree(py::module& m)
             py::return_value_policy::reference)
         .def("access_bool",
             &property_tree::access<bool>,
+            py::return_value_policy::reference)
+        .def("access_uint32",
+            &property_tree::access<uint32_t>,
+            py::return_value_policy::reference)
+        .def("access_uint64",
+            &property_tree::access<uint64_t>,
+            py::return_value_policy::reference)
+        .def("access_byte_vector",
+            &property_tree::access<std::vector<uint8_t>>,
             py::return_value_policy::reference)
         .def("access_range",
             &property_tree::access<uhd::meta_range_t>,

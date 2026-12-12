@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <vector>
 
 namespace uhd { namespace usrp {
 
@@ -53,6 +54,29 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
         return buff;
     }
 
+    // Register before enabling the FPGA. Keep this route through transport teardown.
+    void register_copy_sid(uint32_t sid)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        _copy_queues.try_emplace(sid);
+    }
+
+    std::vector<uint8_t> poll_copy_sid(uint32_t sid, bool pump)
+    {
+        if (pump) {
+            // Route at most one ready USB frame when no stock streamer pumps RX.
+            _internal_get_recv_buff(sid, 0.0);
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& queue = _copy_queues.at(sid);
+        if (queue.empty()) {
+            return {};
+        }
+        auto packet = std::move(queue.front());
+        queue.pop();
+        return packet;
+    }
+
     transport::managed_recv_buffer::sptr _internal_get_recv_buff(
         const uint32_t sid, const double timeout)
     {
@@ -73,10 +97,18 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
         }
         {
             buff = _xport->get_recv_buff(timeout);
-            if (buff) {
+            if (buff && buff->size() >= 2 * sizeof(uint32_t)) {
                 const uint32_t new_sid = uhd::wtohx(buff->cast<const uint32_t*>()[1]);
-                if (new_sid != sid) {
-                    std::lock_guard<std::mutex> l(mutex);
+                std::lock_guard<std::mutex> lock(mutex);
+                auto copy_route = _copy_queues.find(new_sid);
+                if (copy_route != _copy_queues.end()) {
+                    auto& queue = copy_route->second;
+                    if (queue.size() < 8) {
+                        const auto bytes = buff->cast<const uint8_t*>();
+                        queue.emplace(bytes, bytes + buff->size());
+                    }
+                    buff.reset();
+                } else if (new_sid != sid) {
                     if (_queues.count(new_sid) == 0)
                         UHD_LOGGER_ERROR("STREAMER")
                             << "recv packet demuxer unexpected sid 0x" << std::hex
@@ -85,6 +117,8 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
                         _queues[new_sid].push(buff);
                     buff.reset();
                 }
+            } else {
+                buff.reset();
             }
         }
         return buff;
@@ -103,6 +137,7 @@ struct recv_packet_demuxer_3000 : std::enable_shared_from_this<recv_packet_demux
 
     typedef std::queue<transport::managed_recv_buffer::sptr> queue_type_t;
     std::map<uint32_t, queue_type_t> _queues;
+    std::map<uint32_t, std::queue<std::vector<uint8_t>>> _copy_queues;
     transport::zero_copy_if::sptr _xport;
     std::mutex mutex;
 };
