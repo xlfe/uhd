@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <ctime>
 #include <functional>
+#include <iomanip>
+#include <map>
+#include <sstream>
 #include <memory>
 
 using namespace uhd;
@@ -178,6 +181,20 @@ std::vector<usb_device_handle::sptr> get_b200_device_handles(const device_addr_t
     return usb_device_handle::get_device_list(vid_pid_pair_list);
 }
 
+// Bus and device address identify the current USB attachment. A new
+// enumeration gets a new address, so stale locations fail to match.
+static std::string b200_usb_address(const usb_device_handle::sptr& handle)
+{
+    auto dev = std::static_pointer_cast<libusb::special_handle>(handle)->get_device();
+    return std::to_string(libusb_get_bus_number(dev->get())) + ":"
+           + std::to_string(libusb_get_device_address(dev->get()));
+}
+
+// UHD serialises calls to the device find and make callbacks. Keep track of
+// open B2xx objects so DNA discovery cannot reset an in-process RX session.
+static std::map<std::string, std::weak_ptr<device>> b200_open_devices;
+static const char* b200_dna_path = "/mboards/0/fpga_dna";
+
 static device_addrs_t b200_find(const device_addr_t& hint)
 {
     device_addrs_t b200_addrs;
@@ -198,6 +215,19 @@ static device_addrs_t b200_find(const device_addr_t& hint)
     for (device_addr_t hint_i : separate_device_addr(hint)) {
         if (hint_i.has_key("addr") || hint_i.has_key("resource"))
             return b200_addrs;
+    }
+
+    const auto dna = hint.get("dna", "");
+    const bool probe_dna = hint.has_key("dna");
+    if (probe_dna && (!hint.has_key("fpga")
+                         || (dna != "any"
+                             && (dna.size() != 15 || dna.front() > '1'
+                                 || dna.find_first_not_of("0123456789abcdef")
+                                        != std::string::npos
+                                 || dna == "000000000000000")))) {
+        throw uhd::value_error(
+            "B200 DNA discovery requires fpga=<DNA-capable image> and "
+            "dna=any or a nonzero 57-bit DNA as 15 lowercase hex digits");
     }
 
     // Important note:
@@ -236,8 +266,9 @@ static device_addrs_t b200_find(const device_addr_t& hint)
 
     const auto timeout_time = std::chrono::steady_clock::now()
                               + std::chrono::milliseconds(REENUMERATION_TIMEOUT_MS);
-    // search for the device until found or timeout
-    while (std::chrono::steady_clock::now() < timeout_time and b200_addrs.empty()
+    // Retry USB enumeration, but probe each matching attachment only once.
+    bool enumerated = false;
+    while (std::chrono::steady_clock::now() < timeout_time && !enumerated
            and found != 0) {
         for (usb_device_handle::sptr handle : get_b200_device_handles(hint)) {
             usb_control::sptr control;
@@ -254,6 +285,7 @@ static device_addrs_t b200_find(const device_addr_t& hint)
             new_addr["type"]   = "b200";
             new_addr["name"]   = mb_eeprom["name"];
             new_addr["serial"] = handle->get_serial();
+            new_addr["usb_addr"] = b200_usb_address(handle);
             try {
                 // Turn the 16-Bit product ID into a string representation
                 new_addr["product"] = B2XX_STR_NAMES[get_b200_product(handle, mb_eeprom)];
@@ -261,11 +293,45 @@ static device_addrs_t b200_find(const device_addr_t& hint)
                 // No problem if this fails -- this is just device discovery, after all.
                 new_addr["product"] = "B2??";
             }
+            if (hint.has_key("usb_addr") && hint["usb_addr"] != new_addr["usb_addr"])
+                continue;
+            if (!device_filter::device_addr_matches(hint, new_addr))
+                continue;
+            enumerated = true;
+            if (probe_dna) {
+                try {
+                    const auto active = b200_open_devices.find(new_addr["usb_addr"]);
+                    auto radio = active == b200_open_devices.end()
+                                     ? device::sptr()
+                                     : active->second.lock();
+                    if (!radio) {
+                        device_addr_t probe_args = new_addr;
+                        probe_args["fpga"] = hint["fpga"];
+                        probe_args["dna"] = "any";
+                        probe_args["master_clock_rate"] = "16000000";
+                        control.reset();
+                        iface.reset();
+                        radio = std::make_shared<b200_impl>(probe_args, handle);
+                    }
+                    const auto tree = radio->get_tree();
+                    if (!tree->exists(b200_dna_path))
+                        continue;
+                    new_addr["dna"] = tree->access<std::string>(b200_dna_path).get();
+                    if (dna != "any" && new_addr["dna"] != dna)
+                        continue;
+                } catch (const std::exception& e) {
+                    UHD_LOGGER_WARNING("B200") << "DNA probe failed at "
+                                               << new_addr["usb_addr"] << ": " << e.what();
+                    continue;
+                }
+            }
             b200_addrs.push_back(new_addr);
         }
     }
 
-    return device_filter::filter_device_addrs(b200_addrs, hint);
+    if (probe_dna && dna != "any" && b200_addrs.size() > 1)
+        throw uhd::runtime_error("B200 DNA matched more than one USB device");
+    return b200_addrs;
 }
 
 /***********************************************************************
@@ -273,13 +339,23 @@ static device_addrs_t b200_find(const device_addr_t& hint)
  **********************************************************************/
 static device::sptr b200_make(const device_addr_t& device_addr)
 {
+    const auto location = device_addr["usb_addr"];
+    auto& open = b200_open_devices[location];
+    if (auto radio = open.lock())
+        return radio;
     uhd::transport::usb_device_handle::sptr handle;
+
+    const auto make = [&]() {
+        auto radio = std::make_shared<b200_impl>(device_addr, handle);
+        open = radio;
+        return radio;
+    };
 
     // We try twice, because the first time, the link might be in a bad state
     // and we might need to reset the link, but if that didn't help, trying
     // a third time is pointless.
     try {
-        return device::sptr(new b200_impl(device_addr, handle));
+        return make();
     } catch (const uhd::usb_error&) {
         UHD_LOGGER_INFO("B200") << "Detected bad USB state; resetting.";
         libusb::device_handle::sptr dev_handle(libusb::device_handle::get_cached_handle(
@@ -291,7 +367,7 @@ static device::sptr b200_make(const device_addr_t& device_addr)
         dev_handle->reset_device();
     }
 
-    return device::sptr(new b200_impl(device_addr, handle));
+    return make();
 }
 
 UHD_STATIC_BLOCK(register_b200_device)
@@ -307,7 +383,7 @@ b200_impl::b200_impl(
     : _product(B200)
     , // Some safe value
     _revision(0)
-    , _enable_user_regs(device_addr.has_key("enable_user_regs"))
+    , _enable_user_regs(device_addr.has_key("enable_user_regs") || device_addr.has_key("dna"))
     , _time_source(UNKNOWN)
     , _time_set_with_pps(false)
     , _tick_rate(0.0) // Forces a clock initialization at startup
@@ -383,7 +459,8 @@ b200_impl::b200_impl(
     // locate the matching handle in the device list
     for (usb_device_handle::sptr dev_handle : device_list) {
         try {
-            if (dev_handle->get_serial() == device_addr["serial"]) {
+            if (b200_usb_address(dev_handle) == device_addr["usb_addr"]
+                && dev_handle->get_serial() == device_addr["serial"]) {
                 handle = dev_handle;
                 break;
             }
@@ -733,6 +810,24 @@ b200_impl::b200_impl(
     for (size_t i = 0; i < _radio_perifs.size(); i++)
         this->setup_radio(i);
 
+    if (device_addr.has_key("dna")) {
+        constexpr uint64_t mask = (uint64_t{1} << 57) - 1;
+        constexpr uint32_t offset = 254 * 8;
+        if (_radio_perifs.size() != 2)
+            throw uhd::runtime_error("B200 DNA requires two radio readbacks");
+        const auto word = _radio_perifs[0].user_settings->peek64(offset);
+        if ((word >> 57) != 0x56 || !(word & mask)
+            || word != _radio_perifs[1].user_settings->peek64(offset)) {
+            throw uhd::runtime_error("B200 DNA unavailable or inconsistent");
+        }
+        std::ostringstream detected;
+        detected << std::hex << std::setfill('0') << std::setw(15) << (word & mask);
+        const auto expected = device_addr["dna"];
+        if (expected != "any" && expected != detected.str())
+            throw uhd::runtime_error("B200 DNA changed between discovery and open");
+        _tree->create<std::string>(b200_dna_path).set(detected.str());
+    }
+
     // now test each radio module's connection to the codec interface
     for (radio_perifs_t& perif : _radio_perifs) {
         _codec_mgr->loopback_self_test(
@@ -868,6 +963,8 @@ b200_impl::b200_impl(
         _tree->list(mb_path / "dboards" / "A" / "tx_frontends")) {
         tx_spec.push_back(subdev_spec_pair_t("A", fe));
     }
+    if (device_addr.has_key("rx_subdev_spec"))
+        rx_spec = subdev_spec_t(device_addr["rx_subdev_spec"]);
     _tree->access<subdev_spec_t>(mb_path / "rx_subdev_spec").set(rx_spec);
     _tree->access<subdev_spec_t>(mb_path / "tx_subdev_spec").set(tx_spec);
 

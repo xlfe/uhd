@@ -56,27 +56,17 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     }
 
     typedef std::map<std::string, std::set<std::string>> device_multi_addrs_t;
-    typedef std::map<std::string, device_multi_addrs_t> device_addrs_filtered_t;
+    typedef std::pair<std::string, std::string> device_key_t;
+    typedef std::map<device_key_t, device_multi_addrs_t> device_addrs_filtered_t;
     device_addrs_filtered_t found_devices;
-    for (auto it = device_addrs.begin(); it != device_addrs.end(); ++it) {
-        std::string serial    = (*it)["serial"];
-        found_devices[serial] = device_multi_addrs_t();
-        for (std::string key : it->keys()) {
-            if (key != "serial") {
-                found_devices[serial][key].insert(it->get(key));
-            }
-        }
-        for (auto sit = it + 1; sit != device_addrs.end();) {
-            if ((*sit)["serial"] == serial) {
-                for (std::string key : sit->keys()) {
-                    if (key != "serial") {
-                        found_devices[serial][key].insert(sit->get(key));
-                    }
-                }
-                sit = device_addrs.erase(sit);
-            } else {
-                sit++;
-            }
+    for (const auto& addr : device_addrs) {
+        // B2xx units may share a serial. Preserve the attachment alongside
+        // its DNA while still grouping network paths by serial.
+        const device_key_t key{addr["serial"], addr.get("usb_addr", "")};
+        auto& fields = found_devices[key];
+        for (const auto& field : addr.keys()) {
+            if (field != "serial")
+                fields[field].insert(addr[field]);
         }
     }
 
@@ -87,7 +77,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         std::cout << "--------------------------------------------------" << std::endl;
         std::stringstream ss;
         ss << "Device Address:" << std::endl;
-        ss << boost::format("    serial: %s") % dit->first << std::endl;
+        ss << boost::format("    serial: %s") % dit->first.first << std::endl;
         for (auto mit = dit->second.begin(); mit != dit->second.end(); ++mit) {
             for (auto vit = mit->second.begin(); vit != mit->second.end(); ++vit) {
                 ss << boost::format("    %s: %s") % mit->first % *vit << std::endl;
