@@ -705,11 +705,9 @@ b200_impl::b200_impl(
         _demux->register_copy_sid(extension_sid, copy_frames);
         const auto extension = mb_path / "kintex_c0";
         _tree->create<uint64_t>(extension / "status").set_publisher(
-            [ctrl = _local_ctrl]() { return ctrl->peek64(extension_status_reg); });
+            [this]() { return get_c0_rx_status(); });
         _tree->create<bool>(extension / "lease").add_coerced_subscriber(
-            [ctrl = _local_ctrl](bool enabled) {
-                ctrl->poke32(56 * 4, enabled ? 0x43305258 : 0);
-            });
+            [this](bool enabled) { set_c0_rx_lease(enabled); });
         _tree->create<uint32_t>(extension / "event").add_coerced_subscriber(
             [ctrl = _local_ctrl](uint32_t payload) { ctrl->poke32(57 * 4, payload); });
         _tree->create<uint64_t>(extension / "host_copy_drops").set_publisher(
@@ -809,6 +807,13 @@ b200_impl::b200_impl(
     _codec_mgr->init_codec();
     for (size_t i = 0; i < _radio_perifs.size(); i++)
         this->setup_radio(i);
+
+    if (_tree->exists(mb_path / "kintex_c0/lease") && num_radio_chains == 2
+        && _radio_perifs[0].user_settings) {
+        const auto build_id = _radio_perifs[0].user_settings->peek64(24);
+        _c0_uses_radio0 = build_id == 0xca08000000000006ULL
+                          || build_id == 0x56404a1ab7690ec0ULL;
+    }
 
     if (device_addr.has_key("dna")) {
         constexpr uint64_t mask = (uint64_t{1} << 57) - 1;
@@ -1579,17 +1584,65 @@ void b200_impl::update_antenna_sel(const size_t which, const std::string& ant)
     this->update_atrs();
 }
 
+uint64_t b200_impl::get_c0_rx_status()
+{
+    std::lock_guard<std::mutex> lock(_transport_setup_mutex);
+    const auto status = _local_ctrl->peek64(32);
+    if (_c0_radio0_active && !(status & (uint64_t{1} << 32))) {
+        _c0_radio0_active = false;
+        update_enables();
+    }
+    return status;
+}
+
+void b200_impl::set_c0_rx_lease(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(_transport_setup_mutex);
+    constexpr uint32_t lease_register = 56 * 4;
+    constexpr uint32_t lease_key = 0x43305258;
+
+    if (!enabled) {
+        _local_ctrl->poke32(lease_register, 0);
+        if (_c0_radio0_active) {
+            _c0_radio0_active = false;
+            update_enables();
+        }
+        return;
+    }
+
+    if (!_c0_uses_radio0 || _c0_radio0_active) {
+        _local_ctrl->poke32(lease_register, lease_key);
+        return;
+    }
+
+    _c0_radio0_active = true;
+    try {
+        update_enables();
+        _local_ctrl->poke32(lease_register, lease_key);
+    } catch (...) {
+        _c0_radio0_active = false;
+        try {
+            update_enables();
+        } catch (...) {
+            UHD_LOGGER_ERROR("B200") << "Could not restore RX chains after C0 lease failure";
+        }
+        throw;
+    }
+}
+
 void b200_impl::update_enables(void)
 {
     // extract settings from state variables
     const bool enb_tx1 = (_radio_perifs.size() > _fe1)
                          and bool(_radio_perifs[_fe1].tx_streamer.lock());
     const bool enb_rx1 = (_radio_perifs.size() > _fe1)
-                         and bool(_radio_perifs[_fe1].rx_streamer.lock());
+                         and (bool(_radio_perifs[_fe1].rx_streamer.lock())
+                             or (_c0_radio0_active and _fe1 == 0));
     const bool enb_tx2 = (_radio_perifs.size() > _fe2)
                          and bool(_radio_perifs[_fe2].tx_streamer.lock());
     const bool enb_rx2 = (_radio_perifs.size() > _fe2)
-                         and bool(_radio_perifs[_fe2].rx_streamer.lock());
+                         and (bool(_radio_perifs[_fe2].rx_streamer.lock())
+                             or (_c0_radio0_active and _fe2 == 0));
     const size_t num_rx = (enb_rx1 ? 1 : 0) + (enb_rx2 ? 1 : 0);
     const size_t num_tx = (enb_tx1 ? 1 : 0) + (enb_tx2 ? 1 : 0);
     const uint32_t mimo = (num_rx == 2 or num_tx == 2) ? 1 : 0;
@@ -1599,10 +1652,15 @@ void b200_impl::update_enables(void)
             "b200: 2 RX 1 TX and 1 RX 2 TX configurations not possible");
     }
 
+    if (_c0_radio0_active)
+        enforce_tick_rate_limits(num_rx, get_tick_rate(), "RX");
+
     // setup the active chains in the codec
-    _codec_ctrl->set_active_chains(enb_tx1, enb_tx2, enb_rx1, enb_rx2);
-    if ((num_rx + num_tx) == 0)
-        _codec_ctrl->set_active_chains(true, false, true, false); // enable something
+    if ((num_rx + num_tx) == 0) {
+        _codec_ctrl->set_active_chains(true, false, true, false); // keep the codec clock running
+    } else {
+        _codec_ctrl->set_active_chains(enb_tx1, enb_tx2, enb_rx1, enb_rx2);
+    }
 
     // update MIMO state and re-sync times if necessary
     if (_gpio_state.mimo != mimo) {

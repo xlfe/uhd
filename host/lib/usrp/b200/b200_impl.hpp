@@ -256,6 +256,10 @@ private:
     void update_gpio_state(void);
 
     void update_enables(void);
+    void set_c0_rx_lease(bool enabled);
+    uint64_t get_c0_rx_status();
+    bool _c0_uses_radio0 = false;
+    bool _c0_radio0_active = false;
     void update_atrs(void);
 
     double _tick_rate;
